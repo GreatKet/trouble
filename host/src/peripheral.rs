@@ -35,6 +35,7 @@ impl<'d, C: Controller, P: PacketPool> Peripheral<'d, C, P> {
         Self { host }
     }
 
+
     /// Set the filter accept list for advertising.
     ///
     /// This clears the existing filter accept list on the controller and adds the provided entries.
