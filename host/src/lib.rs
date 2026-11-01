@@ -554,6 +554,20 @@ pub trait ShortConnIntervalCmds: bt_hci::controller::Controller {}
 #[cfg(not(feature = "shorter-connection-intervals"))]
 impl<C: bt_hci::controller::Controller> ShortConnIntervalCmds for C {}
 
+/// Auto-implemented when the `channel-sounding` feature is enabled.
+#[cfg(feature = "channel-sounding")]
+pub trait ChannelSoundingCmds: bt_hci::controller::Controller + ControllerCmdSync<LeSetHostFeature> {}
+
+#[cfg(feature = "channel-sounding")]
+impl<C: bt_hci::controller::Controller + ControllerCmdSync<LeSetHostFeature>> ChannelSoundingCmds for C {}
+
+/// Auto-implemented when `channel-sounding` is not enabled.
+#[cfg(not(feature = "channel-sounding"))]
+pub trait ChannelSoundingCmds: bt_hci::controller::Controller {}
+
+#[cfg(not(feature = "channel-sounding"))]
+impl<C: bt_hci::controller::Controller> ChannelSoundingCmds for C {}
+
 /// Trait that defines the controller implementation required by the host.
 ///
 /// The controller must implement the required commands and events to be able to be used with Trouble.
@@ -591,6 +605,7 @@ pub trait Controller:
     + SubratingCmds
     + IsoStreamCmds
     + ShortConnIntervalCmds
+    + ChannelSoundingCmds
 {
 }
 
@@ -627,7 +642,8 @@ impl<
             + SecurityCmds
             + SubratingCmds
             + IsoStreamCmds
-            + ShortConnIntervalCmds,
+            + ShortConnIntervalCmds
+            + ChannelSoundingCmds,
     > Controller for C
 {
 }
