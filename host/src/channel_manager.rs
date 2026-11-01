@@ -734,6 +734,7 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
                         let req = ConnectionParamsRequest::new(
                             params,
                             conn,
+                            header.identifier,
                             #[cfg(feature = "connection-params-update")]
                             true,
                         );
@@ -1133,13 +1134,15 @@ impl<'d, P: PacketPool> ChannelManager<'d, P> {
         host.l2cap_signal(handle, identifier, param, &mut tx[..]).await
     }
 
+    /// Answers a peer's Connection Parameter Update Request. `identifier` is the request's: a
+    /// response must echo it (Core Vol 3, Part A, §4), or the peer cannot match it to its request.
     pub(crate) async fn send_conn_param_update_res<T: Controller>(
         &self,
         handle: ConnHandle,
+        identifier: u8,
         host: &BleHost<'_, T, P>,
         param: &ConnParamUpdateRes,
     ) -> Result<(), BleHostError<T::Error>> {
-        let identifier = self.next_request_id();
         let mut tx = [0; 16];
         host.l2cap_signal(handle, identifier, param, &mut tx[..]).await
     }
@@ -2049,6 +2052,42 @@ mod tests {
         // The minimum itself is accepted.
         let _ = ble.channels().signal(conn, &request(23, 23), ble.connections());
         assert_eq!(channels_in_use(), 1);
+    }
+
+    /// A response to a Connection Parameter Update Request must echo the request's identifier
+    /// (Core Vol 3, Part A, §4), so the request handed to the application has to carry it.
+    #[test]
+    fn conn_param_update_request_keeps_identifier() {
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let builder = crate::new(MockController::new(), &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+
+        let conn = ConnHandle::new(33);
+        ble.connections()
+            .connect(
+                conn,
+                Address::new(AddrKind::PUBLIC, BdAddr::new([0; 6])),
+                LeConnRole::Central,
+                ConnParams::new(),
+            )
+            .unwrap();
+        let Poll::Ready(connection) = ble.connections().poll_accept(LeConnRole::Central, &[], None) else {
+            panic!("connection not accepted");
+        };
+
+        // Connection Parameter Update Request: code 0x12, identifier 0x2A, length 8, then
+        // interval min and max 100 ms (80 x 1.25 ms), latency 0, timeout 1.25 s (125 x 10 ms).
+        let request = [0x12, 0x2A, 8, 0, 80, 0, 80, 0, 0, 0, 125, 0];
+        ble.channels().signal(conn, &request, ble.connections()).unwrap();
+
+        let Poll::Ready(ConnectionEvent::RequestConnectionParams(req)) = embassy_futures::poll_once(connection.next())
+        else {
+            panic!("no connection parameters request posted");
+        };
+        assert_eq!(req.identifier(), 0x2A);
     }
 
     #[test]
