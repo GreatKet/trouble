@@ -1230,11 +1230,12 @@ where
     pub(crate) async fn send_conn_param_update_res(
         &self,
         handle: ConnHandle,
+        identifier: u8,
         param: &ConnParamUpdateRes,
     ) -> Result<(), BleHostError<T::Error>> {
         self.state
             .channels
-            .send_conn_param_update_res(handle, self, param)
+            .send_conn_param_update_res(handle, identifier, self, param)
             .await
     }
 
@@ -1687,6 +1688,8 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                             ..Default::default()
                                         },
                                         event.handle,
+                                        // Not an L2CAP request, so there is no identifier to echo.
+                                        0,
                                         #[cfg(feature = "connection-params-update")]
                                         false,
                                     );
