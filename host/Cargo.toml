@@ -109,6 +109,10 @@ subrating = []
 # Enable Shorter Connection Intervals
 shorter-connection-intervals = []
 
+# Enable Channel Sounding host support: CS events through `EventHandler` and the Channel Sounding
+# (Host Support) feature bit. CS commands are sent with `Stack::command` / `Stack::async_command`.
+channel-sounding = []
+
 # Allow L2CAP SPSU values that are reserved for future use
 allow-reserved-l2cap-psu = []
 

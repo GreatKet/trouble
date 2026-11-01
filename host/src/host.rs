@@ -13,7 +13,7 @@ use bt_hci::cmd::controller_baseband::{
     SetEventMaskPage2,
 };
 use bt_hci::cmd::info::ReadBdAddr;
-#[cfg(any(feature = "iso", feature = "subrating"))]
+#[cfg(any(feature = "iso", feature = "subrating", feature = "channel-sounding"))]
 use bt_hci::cmd::le::LeSetHostFeature;
 #[cfg(feature = "shorter-connection-intervals")]
 use bt_hci::cmd::le::LeSetHostFeatureV2;
@@ -45,6 +45,12 @@ use bt_hci::event::le::{
 };
 #[cfg(feature = "iso")]
 use bt_hci::event::le::{LeCisEstablished, LeCisRequest};
+#[cfg(feature = "channel-sounding")]
+use bt_hci::event::le::{
+    LeCsConfigComplete, LeCsProcedureEnableComplete, LeCsReadRemoteFaeTableComplete,
+    LeCsReadRemoteSupportedCapabilitiesComplete, LeCsSecurityEnableComplete, LeCsSubeventResult,
+    LeCsSubeventResultContinue, LeCsTestEndComplete,
+};
 use bt_hci::event::{DisconnectionComplete, EventKind, NumberOfCompletedPackets, Vendor};
 #[cfg(any(feature = "security", feature = "per-connection-address"))]
 use bt_hci::param::BdAddr;
@@ -1297,6 +1303,32 @@ pub trait EventHandler {
     /// Handle an incoming HCI ISO data packet
     #[cfg(feature = "iso")]
     fn on_iso_data(&self, _packet: &IsoPacket<'_>) {}
+    /// Handle an LE CS Read Remote Supported Capabilities Complete event
+    #[cfg(feature = "channel-sounding")]
+    fn on_cs_read_remote_supported_capabilities_complete(&self, _event: &LeCsReadRemoteSupportedCapabilitiesComplete) {}
+    /// Handle an LE CS Read Remote FAE Table Complete event
+    #[cfg(feature = "channel-sounding")]
+    fn on_cs_read_remote_fae_table_complete(&self, _event: &LeCsReadRemoteFaeTableComplete<'_>) {}
+    /// Handle an LE CS Security Enable Complete event
+    #[cfg(feature = "channel-sounding")]
+    fn on_cs_security_enable_complete(&self, _event: &LeCsSecurityEnableComplete) {}
+    /// Handle an LE CS Config Complete event
+    #[cfg(feature = "channel-sounding")]
+    fn on_cs_config_complete(&self, _event: &LeCsConfigComplete) {}
+    /// Handle an LE CS Procedure Enable Complete event
+    #[cfg(feature = "channel-sounding")]
+    fn on_cs_procedure_enable_complete(&self, _event: &LeCsProcedureEnableComplete) {}
+    /// Handle an LE CS Subevent Result event.
+    ///
+    /// Called from the host runner for every subevent, so copy out what is needed and return.
+    #[cfg(feature = "channel-sounding")]
+    fn on_cs_subevent_result(&self, _event: &LeCsSubeventResult<'_>) {}
+    /// Handle an LE CS Subevent Result Continue event
+    #[cfg(feature = "channel-sounding")]
+    fn on_cs_subevent_result_continue(&self, _event: &LeCsSubeventResultContinue<'_>) {}
+    /// Handle an LE CS Test End Complete event
+    #[cfg(feature = "channel-sounding")]
+    fn on_cs_test_end_complete(&self, _event: &LeCsTestEndComplete) {}
 }
 
 struct DummyHandler;
@@ -1340,7 +1372,8 @@ impl<'d, C: Controller, P: PacketPool> Runner<'d, C, P> {
             + crate::SecurityCmds
             + crate::IsoStreamCmds
             + crate::SubratingCmds
-            + crate::ShortConnIntervalCmds,
+            + crate::ShortConnIntervalCmds
+            + crate::ChannelSoundingCmds,
         C::Error: crate::fmt::Format,
     {
         let dummy = DummyHandler;
@@ -1371,7 +1404,8 @@ impl<'d, C: Controller, P: PacketPool> Runner<'d, C, P> {
             + crate::SecurityCmds
             + crate::IsoStreamCmds
             + crate::SubratingCmds
-            + crate::ShortConnIntervalCmds,
+            + crate::ShortConnIntervalCmds
+            + crate::ChannelSoundingCmds,
         C::Error: crate::fmt::Format,
     {
         let control_fut = self.control.run();
@@ -1671,6 +1705,50 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                     let e = unwrap!(LeCisEstablished::from_hci_bytes_complete(event.data));
                                     event_handler.on_cis_established(&e);
                                 }
+                                #[cfg(feature = "channel-sounding")]
+                                LeEventKind::LeCsReadRemoteSupportedCapabilitiesComplete => {
+                                    let e =
+                                        unwrap!(LeCsReadRemoteSupportedCapabilitiesComplete::from_hci_bytes_complete(
+                                            event.data
+                                        ));
+                                    event_handler.on_cs_read_remote_supported_capabilities_complete(&e);
+                                }
+                                #[cfg(feature = "channel-sounding")]
+                                LeEventKind::LeCsReadRemoteFaeTableComplete => {
+                                    let e =
+                                        unwrap!(LeCsReadRemoteFaeTableComplete::from_hci_bytes_complete(event.data));
+                                    event_handler.on_cs_read_remote_fae_table_complete(&e);
+                                }
+                                #[cfg(feature = "channel-sounding")]
+                                LeEventKind::LeCsSecurityEnableComplete => {
+                                    let e = unwrap!(LeCsSecurityEnableComplete::from_hci_bytes_complete(event.data));
+                                    event_handler.on_cs_security_enable_complete(&e);
+                                }
+                                #[cfg(feature = "channel-sounding")]
+                                LeEventKind::LeCsConfigComplete => {
+                                    let e = unwrap!(LeCsConfigComplete::from_hci_bytes_complete(event.data));
+                                    event_handler.on_cs_config_complete(&e);
+                                }
+                                #[cfg(feature = "channel-sounding")]
+                                LeEventKind::LeCsProcedureEnableComplete => {
+                                    let e = unwrap!(LeCsProcedureEnableComplete::from_hci_bytes_complete(event.data));
+                                    event_handler.on_cs_procedure_enable_complete(&e);
+                                }
+                                #[cfg(feature = "channel-sounding")]
+                                LeEventKind::LeCsSubeventResult => {
+                                    let e = unwrap!(LeCsSubeventResult::from_hci_bytes_complete(event.data));
+                                    event_handler.on_cs_subevent_result(&e);
+                                }
+                                #[cfg(feature = "channel-sounding")]
+                                LeEventKind::LeCsSubeventResultContinue => {
+                                    let e = unwrap!(LeCsSubeventResultContinue::from_hci_bytes_complete(event.data));
+                                    event_handler.on_cs_subevent_result_continue(&e);
+                                }
+                                #[cfg(feature = "channel-sounding")]
+                                LeEventKind::LeCsTestEndComplete => {
+                                    let e = unwrap!(LeCsTestEndComplete::from_hci_bytes_complete(event.data));
+                                    event_handler.on_cs_test_end_complete(&e);
+                                }
                                 _ => {
                                     warn!("Unknown LE event!");
                                 }
@@ -1778,7 +1856,8 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
             + crate::SecurityCmds
             + crate::IsoStreamCmds
             + crate::SubratingCmds
-            + crate::ShortConnIntervalCmds,
+            + crate::ShortConnIntervalCmds
+            + crate::ChannelSoundingCmds,
         C::Error: crate::fmt::Format,
     {
         let host = &self.host;
@@ -1849,6 +1928,17 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         #[cfg(feature = "shorter-connection-intervals")]
         let mask = mask.enable_le_connection_rate_change(true);
 
+        #[cfg(feature = "channel-sounding")]
+        let mask = mask
+            .enable_le_cs_read_remote_supported_capabilities_complete_v1(true)
+            .enable_le_cs_read_remote_fae_table_complete(true)
+            .enable_le_cs_security_enable_complete(true)
+            .enable_le_cs_config_complete(true)
+            .enable_le_cs_procedure_enable_complete(true)
+            .enable_le_cs_subevent_result(true)
+            .enable_le_cs_subevent_result_continue(true)
+            .enable_le_cs_test_end_complete(true);
+
         LeSetEventMask::new(mask).exec(host.controller).await?;
 
         // Without the Connection Isochronous Stream (Host Support) bit set, a peer central is not allowed to
@@ -1896,6 +1986,22 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                 match e {
                     cmd::Error::Hci(bt_hci::param::Error::UNSUPPORTED | bt_hci::param::Error::UNKNOWN_CMD) => {
                         warn!("[host] shorter connection intervals are not supported")
+                    }
+                    e => Err(e)?,
+                }
+            }
+        }
+
+        // Announce Channel Sounding (Host Support) in the LE features, as Zephyr does when CS is enabled.
+        #[cfg(feature = "channel-sounding")]
+        {
+            if let Err(e) = LeSetHostFeature::new(bt_hci::param::LeHostFeature::CHANNEL_SOUNDING, true)
+                .exec(host.controller)
+                .await
+            {
+                match e {
+                    cmd::Error::Hci(bt_hci::param::Error::UNSUPPORTED | bt_hci::param::Error::UNKNOWN_CMD) => {
+                        warn!("[host] channel sounding is not supported")
                     }
                     e => Err(e)?,
                 }
