@@ -19,8 +19,8 @@ use bt_hci::cmd::le::LeSetHostFeature;
 use bt_hci::cmd::le::LeSetHostFeatureV2;
 #[cfg(feature = "security")]
 use bt_hci::cmd::le::{
-    LeAddDeviceToResolvingList, LeClearResolvingList, LeRand, LeRemoveDeviceFromResolvingList,
-    LeSetAddrResolutionEnable, LeSetPrivacyMode, LeSetResolvablePrivateAddrTimeout,
+    LeAddDeviceToResolvingList, LeClearResolvingList, LeRemoveDeviceFromResolvingList, LeSetAddrResolutionEnable,
+    LeSetPrivacyMode, LeSetResolvablePrivateAddrTimeout,
 };
 use bt_hci::cmd::le::{
     LeConnUpdate, LeCreateConnCancel, LeReadBufferSize, LeReadFilterAcceptListSize, LeSetAdvEnable, LeSetEventMask,
@@ -46,7 +46,7 @@ use bt_hci::event::le::{
 #[cfg(feature = "iso")]
 use bt_hci::event::le::{LeCisEstablished, LeCisRequest};
 use bt_hci::event::{DisconnectionComplete, EventKind, NumberOfCompletedPackets, Vendor};
-#[cfg(feature = "security")]
+#[cfg(any(feature = "security", feature = "per-connection-address"))]
 use bt_hci::param::BdAddr;
 #[cfg(feature = "scan")]
 use bt_hci::param::FilterDuplicates;
@@ -169,6 +169,8 @@ impl<'d, P: PacketPool> HostState<'d, P> {
             metrics: RefCell::new(HostMetrics::default()),
             connections: ConnectionManager::new(
                 connections,
+                #[cfg(feature = "per-connection-address")]
+                advertise_handles,
                 #[cfg(feature = "security")]
                 bond_storage,
             ),
@@ -221,7 +223,8 @@ pub(crate) struct InitialState {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AdvHandleState {
     None,
-    Advertising(AdvHandle),
+    /// The handle, and the set's own random address if it has one.
+    Advertising(AdvHandle, #[cfg(feature = "per-connection-address")] Option<BdAddr>),
     Terminated(AdvHandle),
 }
 
@@ -249,13 +252,31 @@ impl<'d> AdvState<'d> {
     pub(crate) fn terminate(&self, handle: AdvHandle) {
         for entry in self.handles.borrow_mut().iter_mut() {
             match entry {
-                AdvHandleState::Advertising(h) if *h == handle => {
+                AdvHandleState::Advertising(h, ..) if *h == handle => {
                     *entry = AdvHandleState::Terminated(handle);
                 }
                 _ => {}
             }
         }
         self.waker.borrow_mut().wake();
+    }
+
+    #[cfg(feature = "per-connection-address")]
+    pub(crate) fn set_address(&self, handle: AdvHandle, addr: Option<BdAddr>) {
+        for entry in self.handles.borrow_mut().iter_mut() {
+            match entry {
+                AdvHandleState::Advertising(h, a) if *h == handle => *a = addr,
+                _ => {}
+            }
+        }
+    }
+
+    #[cfg(feature = "per-connection-address")]
+    pub(crate) fn address_of(&self, handle: AdvHandle) -> Option<BdAddr> {
+        self.handles.borrow().iter().find_map(|entry| match entry {
+            AdvHandleState::Advertising(h, a) if *h == handle => *a,
+            _ => None,
+        })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -270,7 +291,11 @@ impl<'d> AdvState<'d> {
         }
 
         for (idx, entry) in sets.iter().enumerate() {
-            handles[idx] = AdvHandleState::Advertising(entry.adv_handle);
+            handles[idx] = AdvHandleState::Advertising(
+                entry.adv_handle,
+                #[cfg(feature = "per-connection-address")]
+                None,
+            );
         }
     }
 
@@ -490,9 +515,34 @@ where
             && self.state.advertise_command_state.is_idle()
             && self.state.scan_command_state.is_idle())
         {
+            // `poll_cancelled` took this update when all states were idle, but a procedure can
+            // become active before we get the gate (for example, a new `advertise()` that held
+            // the gate while it waited for the cancel of the previous advertising). Keep the
+            // update for a later sync: `push` merges it with a newer update into a full sync.
+            self.state.resolving_list_state.borrow_mut().push(update);
             return Ok(());
         }
 
+        self.sync_resolving_list_unchecked(update).await
+    }
+
+    /// Sync the controller's resolving list, without the check that no procedure is active.
+    ///
+    /// The runner uses it for the start-up full sync. An early `advertise()` (or scan, or connect)
+    /// makes its command state active before it waits for the host to be initialized, so the check
+    /// in `sync_resolving_list` would skip that sync. The caller must make sure that no advertising,
+    /// scanning or connect command can reach the controller during the sync (Bluetooth Core
+    /// Vol 4, Part E, §7.8.38, §7.8.40, §7.8.44, §7.8.77).
+    #[cfg(feature = "security")]
+    async fn sync_resolving_list_unchecked(&self, update: ResolvingListUpdate) -> Result<(), BleHostError<T::Error>>
+    where
+        T: ControllerCmdSync<LeClearResolvingList>
+            + ControllerCmdSync<LeSetAddrResolutionEnable>
+            + ControllerCmdSync<LeRemoveDeviceFromResolvingList>
+            + ControllerCmdSync<LeAddDeviceToResolvingList>
+            + ControllerCmdSync<LeSetPrivacyMode>,
+        T::Error: crate::fmt::Format,
+    {
         let local_irk = self.state.connections.security_manager.get_local_irk();
         let local_irk_bytes = local_irk.map(|k| k.to_le_bytes()).unwrap_or_default();
 
@@ -666,8 +716,14 @@ where
         peer_addr: Address,
         role: LeConnRole,
         params: ConnParams,
-        #[cfg(feature = "security")] resolvable_addrs: ResolvablePrivateAddrs,
+        #[cfg(feature = "security")] mut resolvable_addrs: ResolvablePrivateAddrs,
     ) -> bool {
+        // The controller only reports a local RPA it generated itself. Otherwise it used the
+        // random address, which under privacy is the RPA generated by the host.
+        #[cfg(feature = "security")]
+        if resolvable_addrs.local.is_none() && self.own_addr_kind() == AddrKind::RESOLVABLE_PRIVATE_OR_RANDOM {
+            resolvable_addrs.local = self.state.connections.security_manager.get_local_rpa();
+        }
         match status.to_result() {
             Ok(_) => {
                 if let Err(err) = self.state.connections.connect_with_rpas(
@@ -711,7 +767,7 @@ where
         true
     }
 
-    fn handle_acl(&self, acl: AclPacket<'_>, event_handler: &dyn EventHandler) -> Result<(), Error> {
+    pub(crate) fn handle_acl(&self, acl: AclPacket<'_>, event_handler: &dyn EventHandler) -> Result<(), Error> {
         self.state.connections.received(acl.handle())?;
         let handle = acl.handle();
         let (header, pdu) = match acl.boundary_flag() {
@@ -761,7 +817,7 @@ where
                             .reassembly(acl.handle(), |p| {
                                 let r = if !p.in_progress() {
                                     // Init the new assembly assuming the length of the SDU.
-                                    let (first, payload) = data.split_at(2);
+                                    let (first, payload) = data.split_at_checked(2).ok_or(Error::InvalidValue)?;
                                     let len: u16 = u16::from_le_bytes([first[0], first[1]]);
                                     self.state.channels.check_sdu_len(header.channel, len)?;
                                     let Some(packet) = P::allocate() else {
@@ -820,7 +876,7 @@ where
                             .connections
                             .reassembly(acl.handle(), |p| {
                                 if !p.in_progress() {
-                                    let (first, payload) = data.split_at(2);
+                                    let (first, payload) = data.split_at_checked(2).ok_or(Error::InvalidValue)?;
                                     let len: u16 = u16::from_le_bytes([first[0], first[1]]);
                                     self.state.channels.check_sdu_len(header.channel, len)?;
                                     let Some(packet) = P::allocate() else {
@@ -955,13 +1011,16 @@ where
                         }
                         Err(e) => {
                             warn!("Error decoding attribute payload: {:?}", e);
-                            let opcode = pdu.as_ref()[0];
-                            // Bit 6 = Command Flag. Only send error responses for requests (flag=0)
-                            if opcode & 0x40 == 0 {
+                            // An empty PDU has no opcode: ignore it.
+                            let Some(&opcode) = pdu.as_ref().first() else {
+                                return Ok(());
+                            };
+                            // Answer only requests; see `decode_error_code`.
+                            if let Some(code) = att::decode_error_code(opcode) {
                                 let rsp = att::Att::Server(AttServer::Response(att::AttRsp::Error {
                                     request: opcode,
                                     handle: 0,
-                                    code: att::AttErrorCode::REQUEST_NOT_SUPPORTED,
+                                    code,
                                 }));
                                 let l2cap = L2capHeader {
                                     channel: L2CAP_CID_ATT,
@@ -1260,7 +1319,7 @@ impl<'d, C: Controller, P: PacketPool> Runner<'d, C, P> {
     /// Run the host.
     pub async fn run(&mut self) -> Result<(), BleHostError<C::Error>>
     where
-        C: ControllerCmdSync<Disconnect>
+        C: ControllerCmdAsync<Disconnect>
             + ControllerCmdSync<SetEventMask>
             + ControllerCmdSync<SetEventMaskPage2>
             + ControllerCmdSync<LeSetEventMask>
@@ -1291,7 +1350,7 @@ impl<'d, C: Controller, P: PacketPool> Runner<'d, C, P> {
     /// Run the host with a vendor event handler for custom events.
     pub async fn run_with_handler<E: EventHandler>(&mut self, event_handler: &E) -> Result<(), BleHostError<C::Error>>
     where
-        C: ControllerCmdSync<Disconnect>
+        C: ControllerCmdAsync<Disconnect>
             + ControllerCmdSync<SetEventMask>
             + ControllerCmdSync<SetEventMaskPage2>
             + ControllerCmdSync<LeSetEventMask>
@@ -1340,7 +1399,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
     /// Run the receive loop that polls the controller for events.
     pub async fn run(&mut self) -> Result<(), BleHostError<C::Error>>
     where
-        C: ControllerCmdSync<Disconnect>,
+        C: ControllerCmdAsync<Disconnect>,
     {
         let dummy = DummyHandler;
         self.run_with_handler(&dummy).await
@@ -1350,7 +1409,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
     /// vendor events to the provided closure.
     pub async fn run_with_handler<E: EventHandler>(&mut self, event_handler: &E) -> Result<(), BleHostError<C::Error>>
     where
-        C: ControllerCmdSync<Disconnect>,
+        C: ControllerCmdAsync<Disconnect>,
     {
         let host = &self.host;
         // use embassy_time::Instant;
@@ -1415,7 +1474,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                         ResolvablePrivateAddrs::none(),
                                     ) {
                                         let _ = host
-                                            .command(Disconnect::new(
+                                            .async_command(Disconnect::new(
                                                 e.handle,
                                                 DisconnectReason::RemoteDeviceTerminatedConnLowResources,
                                             ))
@@ -1444,7 +1503,7 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                         },
                                     ) {
                                         let _ = host
-                                            .command(Disconnect::new(
+                                            .async_command(Disconnect::new(
                                                 e.handle,
                                                 DisconnectReason::RemoteDeviceTerminatedConnLowResources,
                                             ))
@@ -1458,6 +1517,14 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                 }
                                 LeEventKind::LeAdvertisingSetTerminated => {
                                     let set = unwrap!(LeAdvertisingSetTerminated::from_hci_bytes_complete(event.data));
+                                    #[cfg(feature = "per-connection-address")]
+                                    if set.status.to_result().is_ok() {
+                                        host.state.connections.set_adv_source(
+                                            set.handle,
+                                            set.adv_handle,
+                                            host.state.advertise_state.address_of(set.adv_handle),
+                                        );
+                                    }
                                     host.state.advertise_state.terminate(set.adv_handle);
                                 }
                                 LeEventKind::LeExtendedAdvertisingReport => {
@@ -1482,15 +1549,11 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                     let event = unwrap!(LePhyUpdateComplete::from_hci_bytes_complete(event.data));
                                     if let Err(e) = event.status.to_result() {
                                         warn!("[host] error updating phy for {:?}: {:?}", event.handle, e);
-                                    } else {
-                                        let _ = host.state.connections.post_handle_event(
-                                            event.handle,
-                                            ConnectionEvent::PhyUpdated {
-                                                tx_phy: event.tx_phy,
-                                                rx_phy: event.rx_phy,
-                                            },
-                                        );
                                     }
+                                    let _ = host
+                                        .state
+                                        .connections
+                                        .post_handle_event(event.handle, phy_update_event(&event));
                                 }
                                 LeEventKind::LeConnectionUpdateComplete => {
                                     let event =
@@ -1500,18 +1563,11 @@ impl<'d, C: Controller, P: PacketPool> RxRunner<'d, C, P> {
                                             "[host] error updating connection parameters for {:?}: {:?}",
                                             event.handle, e
                                         );
-                                    } else {
-                                        let _ = host.state.connections.post_handle_event(
-                                            event.handle,
-                                            ConnectionEvent::ConnectionParamsUpdated {
-                                                conn_interval: Duration::from_micros(event.conn_interval.as_micros()),
-                                                peripheral_latency: event.peripheral_latency,
-                                                supervision_timeout: Duration::from_micros(
-                                                    event.supervision_timeout.as_micros(),
-                                                ),
-                                            },
-                                        );
                                     }
+                                    let _ = host
+                                        .state
+                                        .connections
+                                        .post_handle_event(event.handle, connection_update_event(&event));
                                 }
                                 LeEventKind::LeDataLengthChange => {
                                     let event = unwrap!(LeDataLengthChange::from_hci_bytes_complete(event.data));
@@ -1701,7 +1757,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
     /// Run the control loop for the host
     pub async fn run(&mut self) -> Result<(), BleHostError<C::Error>>
     where
-        C: ControllerCmdSync<Disconnect>
+        C: ControllerCmdAsync<Disconnect>
             + ControllerCmdSync<SetEventMask>
             + ControllerCmdSync<SetEventMaskPage2>
             + ControllerCmdSync<LeSetEventMask>
@@ -1727,16 +1783,6 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
     {
         let host = &self.host;
         Reset::new().exec(host.controller).await?;
-
-        #[cfg(feature = "security")]
-        {
-            let mut seed = [0u8; 32];
-            for chunk in seed.chunks_mut(8) {
-                let bytes: [u8; 8] = LeRand::new().exec(host.controller).await?;
-                chunk.copy_from_slice(&bytes);
-            }
-            host.state.connections.security_manager.set_random_generator_seed(seed);
-        }
 
         {
             let addr = host.state.address.map(|a| a.addr);
@@ -1809,8 +1855,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         // create or accept a CIS.
         #[cfg(feature = "iso")]
         {
-            const LE_FEATURE_CIS_HOST: u8 = 32;
-            if let Err(e) = LeSetHostFeature::new(LE_FEATURE_CIS_HOST, 1)
+            if let Err(e) = LeSetHostFeature::new(bt_hci::param::LeHostFeature::CONN_ISO_STREAM, true)
                 .exec(host.controller)
                 .await
             {
@@ -1827,8 +1872,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         // start the Connection Subrate Update procedure on us.
         #[cfg(feature = "subrating")]
         {
-            const LE_FEATURE_CONN_SUBRATING_HOST: u8 = 38;
-            if let Err(e) = LeSetHostFeature::new(LE_FEATURE_CONN_SUBRATING_HOST, 1)
+            if let Err(e) = LeSetHostFeature::new(bt_hci::param::LeHostFeature::CONN_SUBRATING, true)
                 .exec(host.controller)
                 .await
             {
@@ -1845,8 +1889,7 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         // start the Connection Rate Change procedure on us.
         #[cfg(feature = "shorter-connection-intervals")]
         {
-            const LE_FEATURE_SHORTER_CONNECTION_INTERVALS_HOST: u16 = 73;
-            if let Err(e) = LeSetHostFeatureV2::new(LE_FEATURE_SHORTER_CONNECTION_INTERVALS_HOST, 1)
+            if let Err(e) = LeSetHostFeatureV2::new(bt_hci::param::LeHostFeatureV2::SHORTER_CONNECTION_INTERVALS, true)
                 .exec(host.controller)
                 .await
             {
@@ -1899,13 +1942,16 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                 }
         */
 
-        let _ = host.state.initialized.init(InitialState {
+        // Mark the host as initialized only after the privacy setup below. The start-up resolving
+        // list sync does not check that advertising, scanning and connecting are idle. This is safe
+        // only because the commands of these procedures wait for this mark, so none of them can
+        // reach the controller during the sync.
+        let initial_state = InitialState {
             acl_max: ret.le_acl_data_packet_length as usize,
             acl_total: ret.total_num_le_acl_data_packets as usize,
-        });
-        info!("[host] initialized");
+        };
 
-        let device_address = host.command(ReadBdAddr::new()).await?;
+        let device_address = ReadBdAddr::new().exec(host.controller).await?;
         if *device_address.raw() != [0, 0, 0, 0, 0, 0] {
             let device_address = Address::new(AddrKind::PUBLIC, device_address);
             info!("[host] Device Address {}", device_address);
@@ -1932,9 +1978,13 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
         #[cfg(feature = "security")]
         if host.is_privacy_enabled() {
             host.state.resolving_list_state.borrow_mut().clear();
-            host.sync_resolving_list(ResolvingListUpdate::FullSync).await?;
+            host.sync_resolving_list_unchecked(ResolvingListUpdate::FullSync)
+                .await?;
             info!("[host] privacy initialized");
         }
+
+        let _ = host.state.initialized.init(initial_state);
+        info!("[host] initialized");
 
         loop {
             match select5(
@@ -1962,16 +2012,28 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
             {
                 Either5::First(request) => {
                     trace!("[host] poll disconnecting links");
-                    match host.command(Disconnect::new(request.handle(), request.reason())).await {
-                        Ok(_) => {}
-                        Err(BleHostError::BleHost(Error::Hci(bt_hci::param::Error::UNKNOWN_CONN_IDENTIFIER))) => {}
-                        Err(BleHostError::BleHost(Error::NotFound)) => {}
-                        Err(BleHostError::BleHost(Error::Disconnected)) => {}
+                    let force = match host
+                        .async_command(Disconnect::new(request.handle(), request.reason()))
+                        .await
+                    {
+                        Ok(_) => false,
+                        Err(BleHostError::BleHost(Error::Hci(bt_hci::param::Error::UNKNOWN_CONN_IDENTIFIER))) => {
+                            warn!(
+                                "[host] disconnect returned UNKNOWN_CONN_IDENTIFIER for handle {:?}, forcing disconnect",
+                                request.handle()
+                            );
+                            true
+                        }
+                        Err(BleHostError::BleHost(Error::NotFound)) => true,
+                        Err(BleHostError::BleHost(Error::Disconnected)) => true,
                         Err(e) => {
                             return Err(e);
                         }
+                    };
+                    if force {
+                        let _ = host.state.channels.disconnected(request.handle());
                     }
-                    request.confirm();
+                    request.confirm(force);
                 }
                 Either5::Second(request) => {
                     trace!("[host] poll disconnecting channels");
@@ -1988,30 +2050,48 @@ impl<'d, C: Controller, P: PacketPool> ControlRunner<'d, C, P> {
                 }
                 Either5::Third(action) => match action {
                     #[cfg(feature = "central")]
-                    CancelledCommandState::Connect(_) => {
+                    CancelledCommandState::Connect(ctx) => {
                         trace!("[host] cancel connection create");
-                        if let Err(err) = host.command(LeCreateConnCancel::new()).await {
-                            warn!("[host] error cancelling connection: {:?}", err);
+                        match host.command(LeCreateConnCancel::new()).await {
+                            // The controller ends the initiation with an LE Connection Complete event
+                            // (Unknown Connection Identifier), which returns the state to idle. Going
+                            // idle here instead lets that late event cancel the next connect.
+                            Ok(_) => host.state.connect_command_state.cancel_accepted(ctx),
+                            Err(err) => {
+                                warn!("[host] error cancelling connection: {:?}", err);
+                                // Signal to ensure no one is stuck
+                                host.state.connect_command_state.canceled();
+                            }
                         }
-                        // Signal to ensure no one is stuck
-                        host.state.connect_command_state.canceled();
                     }
                     #[cfg(feature = "peripheral")]
                     CancelledCommandState::Advertise(ext) => {
                         trace!("[host] disabling advertising");
                         #[cfg(feature = "extended-advertising")]
-                        if ext {
-                            host.command(LeSetExtAdvEnable::new(false, &[])).await?
+                        let result = if ext {
+                            host.command(LeSetExtAdvEnable::new(false, &[])).await.map(drop)
                         } else {
-                            host.command(LeSetAdvEnable::new(false)).await?
-                        }
+                            host.command(LeSetAdvEnable::new(false)).await.map(drop)
+                        };
                         #[cfg(not(feature = "extended-advertising"))]
-                        {
+                        let result = {
                             // Extended advertising cannot have been started
                             // (`advertise_ext` is compiled out), so `ext` is
                             // always false here.
                             let _ = ext;
-                            host.command(LeSetAdvEnable::new(false)).await?
+                            host.command(LeSetAdvEnable::new(false)).await.map(drop)
+                        };
+                        match result {
+                            // Disabling legacy advertising that is already disabled has no effect
+                            // (Bluetooth Core v6.2, Vol 4, Part E, §7.8.9), but a controller may
+                            // still report "Command Disallowed" for it. That is benign, and must
+                            // not stop the runner: the disable also runs after every accepted
+                            // legacy advertising connection. For extended advertising, a rejected
+                            // disable can leave sets active, so the error is not tolerated there.
+                            Err(BleHostError::BleHost(Error::Hci(bt_hci::param::Error::CMD_DISALLOWED))) if !ext => {}
+                            // Any other failure is a real error: stop the runner with the original
+                            // error, like before the command state went through the cancel path.
+                            other => other?,
                         }
                         host.state.advertise_command_state.canceled();
                     }
@@ -2181,5 +2261,134 @@ impl<F: FnOnce()> OnDrop<F> {
 impl<F: FnOnce()> Drop for OnDrop<F> {
     fn drop(&mut self) {
         unsafe { self.f.as_ptr().read()() }
+    }
+}
+
+/// The connection event for a completed PHY update procedure, successful or not.
+fn phy_update_event(event: &LePhyUpdateComplete) -> ConnectionEvent {
+    match event.status.to_result() {
+        Ok(()) => ConnectionEvent::PhyUpdated {
+            tx_phy: event.tx_phy,
+            rx_phy: event.rx_phy,
+        },
+        Err(_) => ConnectionEvent::PhyUpdateFailed { status: event.status },
+    }
+}
+
+/// The connection event for a completed connection update procedure, successful or not.
+fn connection_update_event(event: &LeConnectionUpdateComplete) -> ConnectionEvent {
+    match event.status.to_result() {
+        Ok(()) => ConnectionEvent::ConnectionParamsUpdated {
+            conn_interval: Duration::from_micros(event.conn_interval.as_micros()),
+            peripheral_latency: event.peripheral_latency,
+            supervision_timeout: Duration::from_micros(event.supervision_timeout.as_micros()),
+        },
+        Err(_) => ConnectionEvent::ConnectionParamsUpdateFailed { status: event.status },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bt_hci::param::{PhyKind, Status};
+
+    use super::*;
+
+    #[test]
+    fn phy_update_complete() {
+        // Status, connection handle, TX PHY, RX PHY
+        let event = unwrap!(LePhyUpdateComplete::from_hci_bytes_complete(&[
+            0x00, 0x01, 0x00, 0x02, 0x02
+        ]));
+        assert!(matches!(
+            phy_update_event(&event),
+            ConnectionEvent::PhyUpdated {
+                tx_phy: PhyKind::Le2M,
+                rx_phy: PhyKind::Le2M
+            }
+        ));
+    }
+
+    #[test]
+    fn phy_update_collision() {
+        // The peer started another procedure at the same time: the PHYs are unchanged
+        let event = unwrap!(LePhyUpdateComplete::from_hci_bytes_complete(&[
+            0x2a, 0x01, 0x00, 0x01, 0x01
+        ]));
+        assert!(matches!(
+            phy_update_event(&event),
+            ConnectionEvent::PhyUpdateFailed {
+                status: Status::DIFFERENT_TRANSACTION_COLLISION
+            }
+        ));
+    }
+
+    #[test]
+    fn connection_update_complete() {
+        // Status, connection handle, interval 12 x 1.25 ms, latency 0, timeout 400 x 10 ms
+        let event = unwrap!(LeConnectionUpdateComplete::from_hci_bytes_complete(&[
+            0x00, 0x01, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x90, 0x01
+        ]));
+        let ConnectionEvent::ConnectionParamsUpdated {
+            conn_interval,
+            peripheral_latency,
+            supervision_timeout,
+        } = connection_update_event(&event)
+        else {
+            panic!("expected ConnectionParamsUpdated");
+        };
+        assert_eq!(conn_interval, Duration::from_micros(15_000));
+        assert_eq!(peripheral_latency, 0);
+        assert_eq!(supervision_timeout, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn connection_update_rejected() {
+        let event = unwrap!(LeConnectionUpdateComplete::from_hci_bytes_complete(&[
+            0x3b, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        ]));
+        assert!(matches!(
+            connection_update_event(&event),
+            ConnectionEvent::ConnectionParamsUpdateFailed {
+                status: Status::UNACCEPTABLE_CONN_PARAMETERS
+            }
+        ));
+    }
+
+    /// A sync that finds an active procedure keeps its update for a later sync.
+    #[cfg(feature = "security")]
+    #[test]
+    fn deferred_resolving_list_sync_keeps_the_update() {
+        use embassy_futures::block_on;
+
+        use crate::mock_controller::MockController;
+        use crate::prelude::DefaultPacketPool;
+        use crate::{Address, HostResources, Identity};
+
+        let mut resources: HostResources<DefaultPacketPool, 2, 2> = HostResources::new();
+        let builder = crate::new(MockController::new(), &mut resources);
+        let ble = BleHost::new(
+            builder.controller.as_ref().unwrap(),
+            builder.host_state.as_ref().unwrap(),
+        );
+        let identity = Identity {
+            addr: Address::random([1, 2, 3, 4, 5, 0xC6]),
+            irk: None,
+        };
+
+        // Advertising became active after `poll_cancelled` took the update.
+        block_on(ble.advertise_command_state().request(false));
+        // The mock controller panics on any command, so this also checks that the sync sends none.
+        block_on(ble.sync_resolving_list(ResolvingListUpdate::Add(identity))).unwrap();
+        assert!(matches!(
+            ble.state.resolving_list_state.borrow().state,
+            Some(ResolvingListUpdate::Add(i)) if i == identity
+        ));
+
+        // A second deferred update makes a full sync, so no update is lost.
+        block_on(ble.sync_resolving_list(ResolvingListUpdate::Remove(identity))).unwrap();
+        assert!(matches!(
+            ble.state.resolving_list_state.borrow().state,
+            Some(ResolvingListUpdate::FullSync)
+        ));
     }
 }
