@@ -407,6 +407,27 @@ impl<'d, P: PacketPool> ConnectionManager<'d, P> {
         }
     }
 
+    /// Close every central connection that came up but was never accepted. Only the `connect()`
+    /// that asked for a central connection accepts it, so when that future was dropped (its
+    /// caller cancelled it) as the controller made the link, nothing ever would: the peer would
+    /// stay linked at the controller, with nobody serving the link and nothing closing it.
+    pub(crate) fn reject_unaccepted_central(&self) {
+        let mut rejected = false;
+        for storage in self.connections.borrow_mut().iter_mut() {
+            if storage.state == ConnectionState::Connecting && storage.role == LeConnRole::Central {
+                warn!(
+                    "[link][reject] central connection {:?} was not accepted, disconnecting",
+                    storage.handle
+                );
+                storage.state = ConnectionState::DisconnectRequest(DisconnectReason::RemoteUserTerminatedConn);
+                rejected = true;
+            }
+        }
+        if rejected {
+            self.state.borrow_mut().disconnect_waker.wake();
+        }
+    }
+
     pub(crate) fn request_handle_disconnect(&self, handle: ConnHandle, reason: DisconnectReason) {
         if let Some(mut entry) = self.connection_by_handle_mut(handle) {
             if entry.state == ConnectionState::Connected && handle == entry.handle {
@@ -1693,6 +1714,64 @@ pub(crate) mod tests {
             handle.peer_address(),
             Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_2))
         );
+    }
+
+    #[test]
+    fn unaccepted_central_connection_is_rejected() {
+        let mgr = setup();
+
+        // A central connection whose connect() was dropped, and a peripheral one not yet accepted
+        unwrap!(mgr.connect(
+            ConnHandle::new(1),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Central,
+            ConnParams::new(),
+        ));
+        unwrap!(mgr.connect(
+            ConnHandle::new(2),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_2)),
+            LeConnRole::Peripheral,
+            ConnParams::new(),
+        ));
+
+        mgr.reject_unaccepted_central();
+
+        // The central one is to be disconnected, and no later connect() can take it
+        assert!(mgr.poll_accept(LeConnRole::Central, &[], None).is_pending());
+        let Poll::Ready(req) = mgr.poll_disconnecting(None) else {
+            panic!("expected a disconnect request");
+        };
+        assert_eq!(req.handle(), ConnHandle::new(1));
+        assert_eq!(req.reason(), DisconnectReason::RemoteUserTerminatedConn);
+        req.confirm(false);
+        unwrap!(mgr.disconnected(ConnHandle::new(1), Status::SUCCESS));
+        assert!(mgr.poll_disconnecting(None).is_pending());
+
+        // The peripheral one is left to its accept
+        let Poll::Ready(peripheral) = mgr.poll_accept(LeConnRole::Peripheral, &[], None) else {
+            panic!("expected the peripheral connection to be accepted");
+        };
+        assert_eq!(peripheral.handle(), ConnHandle::new(2));
+    }
+
+    #[test]
+    fn accepted_central_connection_is_not_rejected() {
+        let mgr = setup();
+
+        unwrap!(mgr.connect(
+            ConnHandle::new(1),
+            Address::new(AddrKind::RANDOM, BdAddr::new(ADDR_1)),
+            LeConnRole::Central,
+            ConnParams::new(),
+        ));
+        let Poll::Ready(central) = mgr.poll_accept(LeConnRole::Central, &[], None) else {
+            panic!("expected connection to be accepted");
+        };
+
+        mgr.reject_unaccepted_central();
+
+        assert!(mgr.poll_disconnecting(None).is_pending());
+        assert!(central.is_connected());
     }
 
     #[test]

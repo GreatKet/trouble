@@ -756,6 +756,16 @@ where
                     );
                     let mut m = self.state.metrics.borrow_mut();
                     m.connect_events = m.connect_events.wrapping_add(1);
+                    drop(m);
+
+                    // A central connection is only accepted by the `connect()` that asked for it.
+                    // With that future dropped as the controller made the link, the command is
+                    // being cancelled or is idle, and nothing would take this one. (After an
+                    // accepted cancel the command is active until its completion event, but then
+                    // the controller makes no link.)
+                    if role == LeConnRole::Central && !self.state.connect_command_state.is_active() {
+                        self.state.connections.reject_unaccepted_central();
+                    }
                 }
             }
             Err(bt_hci::param::Error::ADV_TIMEOUT) => {

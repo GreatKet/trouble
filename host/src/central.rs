@@ -36,6 +36,8 @@ impl<'stack, C: Controller, P: PacketPool> Central<'stack, C, P> {
             host.connect_command_state().cancel(false);
         });
         host.request_operation(host.connect_command_state(), false).await;
+        // A link that came up while this waited, but was not accepted before the future was dropped
+        let unaccepted = crate::host::OnDrop::new(|| host.connections().reject_unaccepted_central());
 
         let peer = if config.scan_config.filter_accept_list.len() == 1 {
             config.scan_config.filter_accept_list[0]
@@ -68,6 +70,7 @@ impl<'stack, C: Controller, P: PacketPool> Central<'stack, C, P> {
         {
             Either::First(conn) => {
                 _drop.defuse();
+                unaccepted.defuse();
                 host.connect_command_state().done();
                 Ok(conn)
             }
@@ -95,6 +98,8 @@ impl<'stack, C: Controller, P: PacketPool> Central<'stack, C, P> {
             host.connect_command_state().cancel(true);
         });
         host.request_operation(host.connect_command_state(), true).await;
+        // A link that came up while this waited, but was not accepted before the future was dropped
+        let unaccepted = crate::host::OnDrop::new(|| host.connections().reject_unaccepted_central());
 
         let peer = if config.scan_config.filter_accept_list.len() == 1 {
             config.scan_config.filter_accept_list[0]
@@ -133,6 +138,7 @@ impl<'stack, C: Controller, P: PacketPool> Central<'stack, C, P> {
         {
             Either::First(conn) => {
                 _drop.defuse();
+                unaccepted.defuse();
                 host.connect_command_state().done();
                 Ok(conn)
             }

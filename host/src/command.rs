@@ -103,6 +103,12 @@ impl<CTX: Clone + Copy> CommandState<CTX> {
         })
     }
 
+    /// Check if a command is active: requested and neither canceled nor done (or, after an
+    /// accepted cancel, waiting for its completion event).
+    pub fn is_active(&self) -> bool {
+        self.with_inner(|inner| matches!(inner.state, State::Active(_)))
+    }
+
     /// Check if the command state is idle.
     pub fn is_idle(&self) -> bool {
         self.with_inner(|inner| matches!(inner.state, State::Idle))
